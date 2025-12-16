@@ -26,6 +26,10 @@ import {
 	GeminiNativePart
 } from "./types/gemini-native";
 
+const CONNECTION_TIMEOUT_MS = 15000; // 15 seconds for initial connection
+const IDLE_TIMEOUT_MS = 40000; // 40 seconds for stream idle time
+const QUICK_FAIL_THRESHOLD_MS = 5000; // 5 seconds threshold for quick fail retry
+
 // Gemini API response types
 interface GeminiCandidate {
 	content?: {
@@ -143,47 +147,78 @@ export class GeminiApiClient {
 	/**
 	 * Parses a server-sent event (SSE) stream from the Gemini API.
 	 */
-	private async *parseSSEStream(stream: ReadableStream<Uint8Array>): AsyncGenerator<GeminiResponse> {
+	private async *parseSSEStream(
+		stream: ReadableStream<Uint8Array>,
+		idleTimeoutMs?: number
+	): AsyncGenerator<GeminiResponse> {
 		const reader = stream.pipeThrough(new TextDecoderStream()).getReader();
 		let buffer = "";
 		let objectBuffer = "";
+		let idleTimer: any;
 
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) {
-				if (objectBuffer) {
-					try {
-						yield JSON.parse(objectBuffer);
-					} catch (e) {
-						console.error("Error parsing final SSE JSON object:", e);
-					}
+		try {
+			while (true) {
+				// Set idle timeout if configured
+				if (idleTimeoutMs) {
+					idleTimer = setTimeout(() => {
+						console.error(`[GeminiAPI] Stream idle timeout after ${idleTimeoutMs}ms`);
+						reader.cancel("IdleTimeout");
+					}, idleTimeoutMs);
 				}
-				break;
-			}
 
-			buffer += value;
-			const lines = buffer.split("\n");
-			buffer = lines.pop() || ""; // Keep the last, possibly incomplete, line.
+				let readResult;
+				try {
+					readResult = await reader.read();
+				} catch (error) {
+					// Check if it was our timeout cancellation
+					if (error === "IdleTimeout") {
+						throw new Error(`Stream idle timeout after ${idleTimeoutMs}ms`);
+					}
+					throw error;
+				} finally {
+					if (idleTimer) clearTimeout(idleTimer);
+				}
 
-			for (const line of lines) {
-				if (line.trim() === "") {
+				const { done, value } = readResult;
+
+				if (done) {
 					if (objectBuffer) {
 						try {
 							yield JSON.parse(objectBuffer);
 						} catch (e) {
-							console.error("Error parsing SSE JSON object:", e);
+							console.error("Error parsing final SSE JSON object:", e);
 						}
-						objectBuffer = "";
 					}
-				} else if (line.startsWith("data: ")) {
-					objectBuffer += line.substring(6);
+					break;
+				}
+
+				buffer += value;
+				const lines = buffer.split("\n");
+				buffer = lines.pop() || ""; // Keep the last, possibly incomplete, line.
+
+				for (const line of lines) {
+					if (line.trim() === "") {
+						if (objectBuffer) {
+							try {
+								yield JSON.parse(objectBuffer);
+							} catch (e) {
+								console.error("Error parsing SSE JSON object:", e);
+							}
+							objectBuffer = "";
+						}
+					} else if (line.startsWith("data: ")) {
+						objectBuffer += line.substring(6);
+					}
 				}
 			}
+		} finally {
+			if (idleTimer) clearTimeout(idleTimer);
+			reader.releaseLock();
 		}
 	}
 
 	/**
-	 * Converts a message to Gemini format, handling both text and image content.
+		* Converts a message to Gemini format, handling both text and image content.
 	 */
 	private messageToGeminiFormat(msg: ChatMessage): GeminiFormattedMessage {
 		const role = msg.role === "assistant" ? "model" : "user";
@@ -1078,81 +1113,106 @@ export class GeminiApiClient {
 		modelId: string,
 		isRetry: boolean = false
 	): AsyncGenerator<GeminiNativeStreamChunk> {
-		const response = await fetch(`${CODE_ASSIST_ENDPOINT}/${CODE_ASSIST_API_VERSION}:streamGenerateContent?alt=sse`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: `Bearer ${this.authManager.getAccessToken()}`
-			},
-			body: JSON.stringify(streamRequest)
-		});
+		const controller = new AbortController();
+		const timeoutId = setTimeout(() => controller.abort(), CONNECTION_TIMEOUT_MS);
+		const startTime = Date.now();
 
-		if (!response.ok) {
-			if (response.status === 401 && !isRetry) {
-				console.log("Got 401 error in native stream request, clearing token cache and retrying...");
-				await this.authManager.clearTokenCache();
-				await this.authManager.initializeAuth();
+		try {
+			const response = await fetch(`${CODE_ASSIST_ENDPOINT}/${CODE_ASSIST_API_VERSION}:streamGenerateContent?alt=sse`, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: `Bearer ${this.authManager.getAccessToken()}`
+				},
+				body: JSON.stringify(streamRequest),
+				signal: controller.signal
+			});
+
+			clearTimeout(timeoutId); // Clear connection timeout on response
+
+			if (!response.ok) {
+				if (response.status === 401 && !isRetry) {
+					console.log("Got 401 error in native stream request, clearing token cache and retrying...");
+					await this.authManager.clearTokenCache();
+					await this.authManager.initializeAuth();
+					yield* this.performNativeStreamRequest(streamRequest, modelId, true);
+					return;
+				}
+
+				// Handle rate limiting with auto model switching
+				if (this.autoSwitchHelper.isRateLimitStatus(response.status) && !isRetry) {
+					const fallbackModel = this.autoSwitchHelper.getFallbackModel(modelId);
+					if (fallbackModel && this.autoSwitchHelper.isEnabled()) {
+						console.log(
+							`Got ${response.status} error for model ${modelId}, switching to fallback model: ${fallbackModel}`
+						);
+
+						const fallbackRequest = {
+							...streamRequest,
+							model: fallbackModel
+						};
+
+						yield* this.performNativeStreamRequest(fallbackRequest, fallbackModel, true);
+						return;
+					}
+				}
+
+				const errorText = await response.text();
+				console.error(`[GeminiAPI Native] Stream request failed: ${response.status}`, errorText);
+				throw new Error(`Stream request failed: ${response.status}`);
+			}
+
+			if (!response.body) {
+				throw new Error("Response has no body");
+			}
+
+			// Parse SSE stream and yield native format chunks
+			// Pass IDLE_TIMEOUT_MS to detect stalled streams
+			for await (const jsonData of this.parseSSEStream(response.body, IDLE_TIMEOUT_MS)) {
+				// Convert from Code Assist response format to native Gemini format
+				if (jsonData.response?.candidates) {
+					const nativeResponse: GeminiNativeResponse = {
+						candidates: jsonData.response.candidates.map((candidate) => ({
+							content: {
+								role: "model" as const,
+								parts: (candidate.content?.parts || []) as GeminiNativePart[]
+							},
+							finishReason: candidate.finishReason as any,
+							groundingMetadata: candidate.groundingMetadata as Record<string, unknown> | undefined
+						})),
+						usageMetadata: jsonData.response.usageMetadata
+							? {
+								promptTokenCount: jsonData.response.usageMetadata.promptTokenCount || 0,
+								candidatesTokenCount: jsonData.response.usageMetadata.candidatesTokenCount || 0,
+								totalTokenCount:
+									(jsonData.response.usageMetadata.promptTokenCount || 0) +
+									(jsonData.response.usageMetadata.candidatesTokenCount || 0)
+							}
+							: undefined,
+						modelVersion: modelId
+					};
+
+					yield {
+						type: "gemini_native",
+						data: nativeResponse
+					};
+				}
+			}
+		} catch (error: unknown) {
+			clearTimeout(timeoutId); // Ensure timeout is cleared on error
+			const duration = Date.now() - startTime;
+			const isTimeout = error instanceof Error && error.name === "AbortError";
+			const isQuickFail = duration < QUICK_FAIL_THRESHOLD_MS;
+
+			// Retry logic for timeouts or quick failures (network blips)
+			if (!isRetry && (isTimeout || isQuickFail)) {
+				const reason = isTimeout ? "Connection Timeout" : "Quick Fail";
+				console.log(`[GeminiAPI Native] Request failed (${reason}), retrying... Error: ${error instanceof Error ? error.message : String(error)}`);
 				yield* this.performNativeStreamRequest(streamRequest, modelId, true);
 				return;
 			}
 
-			// Handle rate limiting with auto model switching
-			if (this.autoSwitchHelper.isRateLimitStatus(response.status) && !isRetry) {
-				const fallbackModel = this.autoSwitchHelper.getFallbackModel(modelId);
-				if (fallbackModel && this.autoSwitchHelper.isEnabled()) {
-					console.log(
-						`Got ${response.status} error for model ${modelId}, switching to fallback model: ${fallbackModel}`
-					);
-
-					const fallbackRequest = {
-						...streamRequest,
-						model: fallbackModel
-					};
-
-					yield* this.performNativeStreamRequest(fallbackRequest, fallbackModel, true);
-					return;
-				}
-			}
-
-			const errorText = await response.text();
-			console.error(`[GeminiAPI Native] Stream request failed: ${response.status}`, errorText);
-			throw new Error(`Stream request failed: ${response.status}`);
-		}
-
-		if (!response.body) {
-			throw new Error("Response has no body");
-		}
-
-		// Parse SSE stream and yield native format chunks
-		for await (const jsonData of this.parseSSEStream(response.body)) {
-			// Convert from Code Assist response format to native Gemini format
-			if (jsonData.response?.candidates) {
-				const nativeResponse: GeminiNativeResponse = {
-					candidates: jsonData.response.candidates.map((candidate) => ({
-						content: {
-							role: "model" as const,
-							parts: (candidate.content?.parts || []) as GeminiNativePart[]
-						},
-						finishReason: candidate.finishReason as any,
-						groundingMetadata: candidate.groundingMetadata as Record<string, unknown> | undefined
-					})),
-					usageMetadata: jsonData.response.usageMetadata
-						? {
-							promptTokenCount: jsonData.response.usageMetadata.promptTokenCount || 0,
-							candidatesTokenCount: jsonData.response.usageMetadata.candidatesTokenCount || 0,
-							totalTokenCount:
-								(jsonData.response.usageMetadata.promptTokenCount || 0) +
-								(jsonData.response.usageMetadata.candidatesTokenCount || 0)
-						}
-						: undefined,
-					modelVersion: modelId
-				};
-
-				yield {
-					type: "gemini_native",
-					data: nativeResponse
-				};
-			}
+			throw error;
 		}
 	}
 }
