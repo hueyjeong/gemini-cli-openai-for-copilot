@@ -26,8 +26,8 @@ import {
 	GeminiNativePart
 } from "./types/gemini-native";
 
-const CONNECTION_TIMEOUT_MS = 15000; // 15 seconds for initial connection
-const IDLE_TIMEOUT_MS = 40000; // 40 seconds for stream idle time
+const CONNECTION_TIMEOUT_MS = 100000; // 100 seconds for initial connection
+const IDLE_TIMEOUT_MS = 100000; // 60 seconds for stream idle time
 const QUICK_FAIL_THRESHOLD_MS = 5000; // 5 seconds threshold for quick fail retry
 
 // Gemini API response types
