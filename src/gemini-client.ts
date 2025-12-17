@@ -1015,6 +1015,107 @@ export class GeminiApiClient {
 	}
 
 	/**
+	 * Logs request body for debugging with masked text content.
+	 */
+	private logRequestBodyForDebug(streamRequest: Record<string, unknown>, statusCode: number): void {
+		try {
+			const debugRequest = JSON.parse(JSON.stringify(streamRequest));
+			const req = debugRequest.request as any;
+
+			// Mask text in contents
+			if (req?.contents && Array.isArray(req.contents)) {
+				req.contents.forEach((c: any) => {
+					if (c.parts && Array.isArray(c.parts)) {
+						c.parts.forEach((p: any) => {
+							if (p.text) p.text = `[MASKED_TEXT_LENGTH_${p.text.length}]`;
+							// Mask functionResponse content
+							if (p.functionResponse?.response) {
+								const resp = p.functionResponse.response;
+								if (resp.content) resp.content = `[MASKED_CONTENT_LENGTH_${resp.content.length}]`;
+								if (resp.result) resp.result = `[MASKED_RESULT_LENGTH_${resp.result.length}]`;
+							}
+						});
+					}
+				});
+			}
+
+			// Mask descriptions in tools/functionDeclarations
+			if (req?.tools && Array.isArray(req.tools)) {
+				req.tools.forEach((tool: any) => {
+					if (tool.functionDeclarations && Array.isArray(tool.functionDeclarations)) {
+						tool.functionDeclarations.forEach((fd: any) => {
+							if (fd.description) fd.description = `[MASKED_DESC_LENGTH_${fd.description.length}]`;
+						});
+					}
+				});
+			}
+
+			console.error(`[GeminiAPI Native] Request Body (Status ${statusCode}):`, JSON.stringify(debugRequest, null, 2));
+		} catch (e) {
+			console.error("[GeminiAPI Native] Failed to log request body:", e);
+		}
+	}
+
+	/**
+	 * Converts contents from snake_case to camelCase for Gemini API compatibility.
+	 * Handles function_call -> functionCall, function_response -> functionResponse
+	 * Also ensures all content objects have a role field.
+	 */
+	private convertContentsToNativeFormat(contents: unknown[]): unknown[] {
+		return contents.map((content: any) => {
+			if (!content.parts || !Array.isArray(content.parts)) {
+				return content;
+			}
+
+			let hasFunctionResponse = false;
+			let hasFunctionCall = false;
+
+			const convertedParts = content.parts.map((part: any) => {
+				const newPart: Record<string, unknown> = {};
+
+				for (const [key, value] of Object.entries(part)) {
+					// Convert snake_case keys to camelCase
+					if (key === "function_call") {
+						newPart["functionCall"] = value;
+						hasFunctionCall = true;
+					} else if (key === "function_response") {
+						newPart["functionResponse"] = value;
+						hasFunctionResponse = true;
+					} else if (key === "functionCall") {
+						newPart[key] = value;
+						hasFunctionCall = true;
+					} else if (key === "functionResponse") {
+						newPart[key] = value;
+						hasFunctionResponse = true;
+					} else {
+						newPart[key] = value;
+					}
+				}
+
+				return newPart;
+			});
+
+			// Determine role if missing
+			let role = content.role;
+			if (!role) {
+				// functionResponse should have role "user"
+				// functionCall should have role "model"
+				if (hasFunctionResponse) {
+					role = "user";
+				} else if (hasFunctionCall) {
+					role = "model";
+				}
+			}
+
+			return {
+				...content,
+				role,
+				parts: convertedParts
+			};
+		});
+	}
+
+	/**
 	 * Builds the stream request for native Gemini API format.
 	 */
 	private buildNativeStreamRequest(
@@ -1037,6 +1138,7 @@ export class GeminiApiClient {
 			if (gc.seed !== undefined) generationConfig.seed = gc.seed;
 			if (gc.responseMimeType !== undefined) generationConfig.responseMimeType = gc.responseMimeType;
 		}
+
 
 		// Force thinkingConfig for thinking models (Gemini 3 Pro, Gemini 2.5 Pro/Flash)
 		// Always use HIGH thinking level to ensure thought: true parts are returned
@@ -1062,8 +1164,8 @@ export class GeminiApiClient {
 		// 	}
 		// }
 
-		// Build contents - pass through directly (native format)
-		const contents = request.contents;
+		// Build contents - convert snake_case to camelCase for Gemini API compatibility
+		const contents = this.convertContentsToNativeFormat(request.contents);
 
 		// Build the request
 		const streamRequest: Record<string, unknown> = {
@@ -1155,6 +1257,12 @@ export class GeminiApiClient {
 			clearTimeout(timeoutId); // Clear connection timeout on response
 
 			if (!response.ok) {
+				const errorText = await response.text();
+				console.error(`[GeminiAPI Native] Stream request failed: ${response.status}`, errorText);
+
+				// Log request body for debugging (masked) - always log on error
+				this.logRequestBodyForDebug(streamRequest, response.status);
+
 				if (response.status === 401 && !isRetry) {
 					console.log("Got 401 error in native stream request, clearing token cache and retrying...");
 					await this.authManager.clearTokenCache();
@@ -1179,27 +1287,6 @@ export class GeminiApiClient {
 						yield* this.performNativeStreamRequest(fallbackRequest, fallbackModel, true);
 						return;
 					}
-				}
-
-				const errorText = await response.text();
-				console.error(`[GeminiAPI Native] Stream request failed: ${response.status}`, errorText);
-
-				// Log request body for debugging (masked)
-				try {
-					const debugRequest = JSON.parse(JSON.stringify(streamRequest));
-					const req = debugRequest.request as any;
-					if (req?.contents && Array.isArray(req.contents)) {
-						req.contents.forEach((c: any) => {
-							if (c.parts && Array.isArray(c.parts)) {
-								c.parts.forEach((p: any) => {
-									if (p.text) p.text = `[MASKED_TEXT_LENGTH_${p.text.length}]`;
-								});
-							}
-						});
-					}
-					console.error(`[GeminiAPI Native] Request Body (Failed):`, JSON.stringify(debugRequest, null, 2));
-				} catch (e) {
-					console.error("[GeminiAPI Native] Failed to log request body:", e);
 				}
 
 				throw new Error(`Stream request failed: ${response.status}`);

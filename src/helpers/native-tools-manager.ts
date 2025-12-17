@@ -8,6 +8,7 @@ import {
 } from "../types/native-tools";
 import { CitationsProcessor } from "./citations-processor";
 import { NATIVE_TOOLS_DEFAULTS } from "../constants";
+import { sanitizeSchemaForGemini } from "./generation-config-validator";
 
 /**
  * Manages the integration of native Gemini tools, including Google Search,
@@ -146,5 +147,27 @@ export class NativeToolsManager {
 			includeGroundingMetadata: env.INCLUDE_GROUNDING_METADATA !== "false",
 			includeSearchEntryPoint: env.INCLUDE_SEARCH_ENTRY_POINT === "true"
 		};
+	}
+
+	/**
+	 * Sanitizes a list of tools for Gemini API.
+	 */
+	public sanitizeTools(tools: any[]): any[] {
+		if (!tools || !Array.isArray(tools)) {
+			return tools;
+		}
+
+		return tools.map((tool) => {
+			if (tool.function && tool.function.parameters) {
+				return {
+					...tool,
+					function: {
+						...tool.function,
+						parameters: sanitizeSchemaForGemini(tool.function.parameters)
+					}
+				};
+			}
+			return tool;
+		});
 	}
 }
