@@ -14,7 +14,7 @@ import { CODE_ASSIST_ENDPOINT, CODE_ASSIST_API_VERSION } from "./config";
 import { REASONING_MESSAGES, REASONING_CHUNK_DELAY, THINKING_CONTENT_CHUNK_SIZE } from "./constants";
 import { geminiCliModels } from "./models";
 import { validateImageUrl } from "./utils/image-utils";
-import { GenerationConfigValidator } from "./helpers/generation-config-validator";
+import { GenerationConfigValidator, sanitizeSchemaForGemini } from "./helpers/generation-config-validator";
 import { AutoModelSwitchingHelper } from "./helpers/auto-model-switching";
 import { NativeToolsManager } from "./helpers/native-tools-manager";
 import { CitationsProcessor } from "./helpers/citations-processor";
@@ -1040,24 +1040,27 @@ export class GeminiApiClient {
 
 		// Force thinkingConfig for thinking models (Gemini 3 Pro, Gemini 2.5 Pro/Flash)
 		// Always use HIGH thinking level to ensure thought: true parts are returned
-		const isThinkingModel = modelId.includes("gemini-3") || modelId.includes("gemini-2.5");
-		if (isThinkingModel) {
-			if (modelId.includes("gemini-3")) {
-				// Gemini 3 uses thinkingLevel
-				generationConfig.thinkingConfig = {
-					thinkingLevel: "HIGH",
-					includeThoughts: true
-				};
-				// console.log(`[buildNativeStreamRequest] Forcing thinkingConfig for ${modelId}:`, JSON.stringify(generationConfig.thinkingConfig));
-			} else if (modelId.includes("gemini-2.5")) {
-				// Gemini 2.5 uses thinkingBudget (-1 = dynamic)
-				generationConfig.thinkingConfig = {
-					thinkingBudget: -1,
-					includeThoughts: true
-				};
-				// console.log(`[buildNativeStreamRequest] Forcing thinkingConfig for ${modelId}:`, JSON.stringify(generationConfig.thinkingConfig));
-			}
-		}
+		// BUT only if tools are not present (Gemini 3 throws INVALID_ARGUMENT if both are present)
+		// const isThinkingModel = modelId.includes("gemini-3") || modelId.includes("gemini-2.5");
+		// const hasTools = request.tools && request.tools.length > 0;
+
+		// if (isThinkingModel && !hasTools) {
+		// 	if (modelId.includes("gemini-3")) {
+		// 		// Gemini 3 uses thinkingLevel
+		// 		generationConfig.thinkingConfig = {
+		// 			thinkingLevel: "HIGH",
+		// 			includeThoughts: true
+		// 		};
+		// 		// console.log(`[buildNativeStreamRequest] Forcing thinkingConfig for ${modelId}:`, JSON.stringify(generationConfig.thinkingConfig));
+		// 	} else if (modelId.includes("gemini-2.5")) {
+		// 		// Gemini 2.5 uses thinkingBudget (-1 = dynamic)
+		// 		generationConfig.thinkingConfig = {
+		// 			thinkingBudget: -1,
+		// 			includeThoughts: true
+		// 		};
+		// 		// console.log(`[buildNativeStreamRequest] Forcing thinkingConfig for ${modelId}:`, JSON.stringify(generationConfig.thinkingConfig));
+		// 	}
+		// }
 
 		// Build contents - pass through directly (native format)
 		const contents = request.contents;
@@ -1083,7 +1086,28 @@ export class GeminiApiClient {
 
 		// Add tools if present
 		if (request.tools && request.tools.length > 0) {
-			(streamRequest.request as Record<string, unknown>).tools = request.tools;
+			// Sanitize tools schema for Gemini API compatibility
+			// Convert to Gemini native format:
+			// - function_declarations -> functionDeclarations (camelCase)
+			// - parameters -> parametersJsonSchema
+			// - type values: OBJECT -> object, STRING -> string, etc.
+			const sanitizedTools = request.tools.map((tool: any) => {
+				// Handle both camelCase and snake_case formats
+				const funcDecls = tool.functionDeclarations || tool.function_declarations;
+
+				if (funcDecls && Array.isArray(funcDecls)) {
+					return {
+						functionDeclarations: funcDecls.map((fd: any) => ({
+							name: fd.name,
+							description: fd.description,
+							// Convert parameters to parametersJsonSchema and sanitize
+							parametersJsonSchema: sanitizeSchemaForGemini(fd.parametersJsonSchema || fd.parameters)
+						}))
+					};
+				}
+				return tool;
+			});
+			(streamRequest.request as Record<string, unknown>).tools = sanitizedTools;
 		}
 
 		// Add tool config if present
@@ -1105,7 +1129,7 @@ export class GeminiApiClient {
 	}
 
 	/**
-	 * Performs the native stream request and yields Gemini-native format chunks.
+		* Performs the native stream request and yields Gemini-native format chunks.
 	 * Preserves thought_signature and all other native fields.
 	 */
 	private async *performNativeStreamRequest(
@@ -1159,6 +1183,25 @@ export class GeminiApiClient {
 
 				const errorText = await response.text();
 				console.error(`[GeminiAPI Native] Stream request failed: ${response.status}`, errorText);
+
+				// Log request body for debugging (masked)
+				try {
+					const debugRequest = JSON.parse(JSON.stringify(streamRequest));
+					const req = debugRequest.request as any;
+					if (req?.contents && Array.isArray(req.contents)) {
+						req.contents.forEach((c: any) => {
+							if (c.parts && Array.isArray(c.parts)) {
+								c.parts.forEach((p: any) => {
+									if (p.text) p.text = `[MASKED_TEXT_LENGTH_${p.text.length}]`;
+								});
+							}
+						});
+					}
+					console.error(`[GeminiAPI Native] Request Body (Failed):`, JSON.stringify(debugRequest, null, 2));
+				} catch (e) {
+					console.error("[GeminiAPI Native] Failed to log request body:", e);
+				}
+
 				throw new Error(`Stream request failed: ${response.status}`);
 			}
 

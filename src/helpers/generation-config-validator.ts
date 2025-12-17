@@ -44,7 +44,7 @@ const UNSUPPORTED_SCHEMA_KEYS = [
  * Recursively sanitizes a JSON Schema object by removing unsupported keys for Gemini API.
  * Also ensures 'required' array only contains fields that exist in 'properties'.
  */
-function sanitizeSchemaForGemini(schema: unknown): unknown {
+export function sanitizeSchemaForGemini(schema: unknown): unknown {
 	if (schema === null || schema === undefined) {
 		return schema;
 	}
@@ -72,6 +72,11 @@ function sanitizeSchemaForGemini(schema: unknown): unknown {
 			const properties = sanitized.properties as Record<string, unknown>;
 			const propertyNames = Object.keys(properties);
 			sanitized.required = (sanitized.required as string[]).filter((field) => propertyNames.includes(field));
+		}
+
+		// Convert type to lowercase for Gemini API compatibility
+		if (typeof sanitized.type === "string") {
+			sanitized.type = sanitized.type.toLowerCase();
 		}
 
 		return sanitized;
